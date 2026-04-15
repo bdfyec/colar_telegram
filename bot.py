@@ -1,20 +1,15 @@
-import asyncio
-import io
 import json
 import logging
 import os
 import threading
 import time
+from collections import deque
 
-import matplotlib
-matplotlib.use('Agg')
-from matplotlib.figure import Figure
-import matplotlib.pyplot as plt
 import numpy as np
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler
 
-from keep_alive import keep_alive
+from keep_alive import keep_alive, set_state_provider
 from physics.rings import AsteroidBelt
 from data.constants import G
 from data.real_data import real_masses, real_init_pos, real_init_vel, body_colors, body_radii
@@ -27,6 +22,7 @@ SAVE_FILE = "sim_save.json"
 CHAT_IDS_FILE = "chat_ids.json"
 C = 63239.7
 KM_PER_AU = 149597870.7
+WEB_BASE_URL = os.environ.get("PUBLIC_BASE_URL")
 
 PLANET_NAMES = {
     "sun": "Солнце",
@@ -64,40 +60,22 @@ PLANET_ICONS = {
     "titan": "🛰",
 }
 
-MARKER_PX = {
-    "sun": 11,
-    "jupiter": 7,
-    "saturn": 6,
-    "uranus": 5,
-    "neptune": 5,
-    "earth": 5,
-    "venus": 5,
-    "mars": 4,
-    "mercury": 3,
-    "moon": 3,
-    "io": 2,
-    "europa": 2,
-    "ganymede": 2,
-    "callisto": 2,
-    "titan": 2,
-}
-
-ZOOM_HALF_WIDTH = {
-    "sun": 5.0,
-    "mercury": 0.5,
-    "venus": 0.8,
-    "earth": 0.15,
-    "moon": 0.006,
-    "mars": 0.30,
-    "jupiter": 1.5,
-    "saturn": 2.0,
-    "uranus": 3.0,
-    "neptune": 3.5,
-    "io": 0.004,
-    "europa": 0.006,
-    "ganymede": 0.009,
-    "callisto": 0.015,
-    "titan": 0.011,
+PLANET_RADII_KM = {
+    "sun": 696340.0,
+    "mercury": 2439.7,
+    "venus": 6051.8,
+    "earth": 6371.0,
+    "moon": 1737.4,
+    "mars": 3389.5,
+    "jupiter": 69911.0,
+    "saturn": 58232.0,
+    "uranus": 25362.0,
+    "neptune": 24622.0,
+    "io": 1821.6,
+    "europa": 1560.8,
+    "ganymede": 2634.1,
+    "callisto": 2410.3,
+    "titan": 2574.7,
 }
 
 SATELLITES = [
@@ -150,8 +128,6 @@ def create_bodies():
     return result
 
 
-view_min, view_max = -35.0, 35.0
-view_cx, view_cy = 0.0, 0.0
 dt = 5e-6
 time_curr = 0.0
 speed = 1.0
@@ -165,6 +141,17 @@ sim_lock = threading.Lock()
 
 bodies = create_bodies()
 ring = AsteroidBelt(M_belt=1e-4, R_in=2.0, R_out=3.5, N_segments=90)
+trail_history = {body.name: deque(maxlen=400) for body in bodies}
+
+
+def _reset_trails():
+    global trail_history
+    trail_history = {body.name: deque(maxlen=400) for body in bodies}
+    for body in bodies:
+        trail_history[body.name].append(body.pos.copy())
+
+
+_reset_trails()
 
 
 def save_state():
@@ -175,7 +162,6 @@ def save_state():
             "paused": paused,
             "use_gr": use_gr,
             "step_count": step_count,
-            "view": [view_min, view_max, view_cx, view_cy],
             "focused_body": focused_body,
             "bodies": [
                 {"name": b.name, "pos": b.pos.tolist(), "vel": b.vel.tolist()}
@@ -188,7 +174,7 @@ def save_state():
 
 def load_state():
     global bodies, time_curr, speed, paused, use_gr, step_count
-    global view_min, view_max, view_cx, view_cy, focused_body
+    global focused_body
     if not os.path.exists(SAVE_FILE):
         return False
     try:
@@ -200,13 +186,13 @@ def load_state():
             paused = data["paused"]
             use_gr = data["use_gr"]
             step_count = data["step_count"]
-            view_min, view_max, view_cx, view_cy = data["view"]
             focused_body = data.get("focused_body")
             saved = {b["name"]: b for b in data["bodies"]}
             for body in bodies:
                 if body.name in saved:
                     body.pos = np.array(saved[body.name]["pos"], dtype=np.float64)
                     body.vel = np.array(saved[body.name]["vel"], dtype=np.float64)
+            _reset_trails()
         print(f"✅ Загружено сохранение: t={time_curr:.4f} лет, шагов={step_count}")
         return True
     except Exception as exc:
@@ -254,7 +240,7 @@ def compute_accelerations(current_bodies, current_ring, gr_enabled):
 
 def _apply_cmd(cmd):
     global bodies, time_curr, speed, paused, use_gr, ring
-    global view_min, view_max, view_cx, view_cy, step_count, focused_body
+    global step_count, focused_body
 
     if cmd == "play":
         paused = False
@@ -270,17 +256,14 @@ def _apply_cmd(cmd):
     elif cmd == "reset":
         bodies = create_bodies()
         ring = AsteroidBelt(M_belt=1e-4, R_in=2.0, R_out=3.5, N_segments=90)
+        _reset_trails()
         time_curr = 0.0
         step_count = 0
         paused = False
         speed = 1.0
         use_gr = True
-        view_min, view_max = -35.0, 35.0
-        view_cx, view_cy = 0.0, 0.0
         focused_body = None
     elif cmd == "view_full":
-        view_min, view_max = -35.0, 35.0
-        view_cx, view_cy = 0.0, 0.0
         focused_body = None
     elif cmd == "speed_up":
         direction = -1.0 if speed < 0 else 1.0
@@ -294,10 +277,6 @@ def _apply_cmd(cmd):
         planet_name = cmd.split(":", 1)[1]
         target = next((b for b in bodies if b.name == planet_name), None)
         if target:
-            half_width = ZOOM_HALF_WIDTH.get(planet_name, 5.0)
-            view_cx = float(target.pos[0])
-            view_cy = float(target.pos[1])
-            view_min, view_max = -half_width, half_width
             focused_body = planet_name
     elif cmd.startswith("set_speed:"):
         try:
@@ -341,7 +320,7 @@ def remember_update_chat(update):
 
 def simulation_loop():
     global bodies, time_curr, speed, paused, use_gr, ring
-    global view_min, view_max, view_cx, view_cy, step_count
+    global step_count
     print("🚀 Симуляция запущена")
     last_autosave = time.time()
 
@@ -361,6 +340,8 @@ def simulation_loop():
                 a2 = compute_accelerations(bodies, ring, use_gr)
                 for i, body in enumerate(bodies):
                     body.vel += 0.5 * (a1[i] + a2[i]) * dt_step
+                    if step_count % 5 == 0 and body.name in trail_history:
+                        trail_history[body.name].append(body.pos.copy())
                 time_curr += dt_step
                 step_count += 1
 
@@ -371,56 +352,6 @@ def simulation_loop():
             print(f"💾 Автосохранение: t={time_curr:.4f} лет")
 
         time.sleep(0.0005)
-
-
-def generate_image():
-    with sim_lock:
-        snap = [(b.name, b.pos.copy(), b.color) for b in bodies]
-        t_snapshot = time_curr
-        vmin, vmax, vcx, vcy = view_min, view_max, view_cx, view_cy
-        gr_enabled = use_gr
-        steps = step_count
-        focus = focused_body
-
-    if focus:
-        focus_point = next((pos for name, pos, color in snap if name == focus), None)
-        if focus_point is not None:
-            vcx = float(focus_point[0])
-            vcy = float(focus_point[1])
-
-    earth_p = next(p for n, p, c in snap if n == "earth")
-    moon_p = next(p for n, p, c in snap if n == "moon")
-    moon_km = np.linalg.norm(moon_p - earth_p) * KM_PER_AU / 1000
-
-    fig = Figure(figsize=(12, 11), facecolor="black")
-    ax = fig.add_subplot(111)
-    ax.set_facecolor("black")
-    ax.set_xlim(vcx + vmin, vcx + vmax)
-    ax.set_ylim(vcy + vmin, vcy + vmax)
-    ax.set_aspect("equal")
-    ax.grid(True, alpha=0.10, color="gray", linewidth=0.5)
-
-    title = f"t = {t_snapshot:.4f} лет | шагов: {steps} | ОТО: {'вкл' if gr_enabled else 'выкл'}"
-    if moon_km > 500:
-        title += " | ⚠ ЛУНА УЛЕТАЕТ"
-    ax.set_title(title, color="#888888", fontsize=10, pad=5)
-    ax.set_xlabel("X (а.е.)", color="#555555", fontsize=9)
-    ax.set_ylabel("Y (а.е.)", color="#555555", fontsize=9)
-    ax.tick_params(colors="#444444", labelsize=8)
-    for spine in ax.spines.values():
-        spine.set_edgecolor("#222222")
-
-    for name, pos, color in snap:
-        marker_size = MARKER_PX.get(name, 4)
-        point_color = "red" if name == "moon" and moon_km > 500 else color
-        ax.plot(pos[0], pos[1], "o", markersize=marker_size, color=point_color, markeredgewidth=0, zorder=5)
-
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", facecolor="black", dpi=110, bbox_inches="tight", pad_inches=0.1)
-    buf.seek(0)
-    buf.name = "solar_snapshot.png"
-    plt.close(fig)
-    return buf
 
 
 def get_status():
@@ -447,9 +378,38 @@ def get_status():
             "earth_dist": float(np.linalg.norm(earth.pos)),
             "moon_dist": float(np.linalg.norm(moon.pos - earth.pos) * KM_PER_AU / 1000),
             "use_gr": use_gr,
-            "view": (view_min, view_max, view_cx, view_cy),
             "objects": objects,
         }
+
+
+def get_web_state():
+    st = get_status()
+    objects = []
+    with sim_lock:
+        trails = {
+            name: [[float(p[0]), float(p[1]), float(p[2])] for p in points]
+            for name, points in trail_history.items()
+        }
+    for obj in st["objects"]:
+        name = obj["name"]
+        objects.append({
+            "name": name,
+            "label": PLANET_NAMES.get(name, name),
+            "pos": [float(v) for v in obj["pos"]],
+            "radius": float(body_radii.get(name, 0.03)),
+            "radius_km": float(PLANET_RADII_KM.get(name, 1000.0)),
+            "distance_from_sun_au": float(obj["distance_from_sun"]),
+            "color": body_colors.get(name, "#FFFFFF"),
+            "trail": trails.get(name, []),
+        })
+    return {
+        "time": float(st["time"]),
+        "speed": float(st["speed"]),
+        "paused": bool(st["paused"]),
+        "use_gr": bool(st["use_gr"]),
+        "focused_body": focused_body,
+        "objects": objects,
+    }
 
 
 def format_status(full=True):
@@ -503,7 +463,6 @@ def control_keyboard():
         ],
         [
             InlineKeyboardButton("📊 Статус", callback_data="status"),
-            InlineKeyboardButton("📸 Снимок", callback_data="snapshot"),
         ],
         [InlineKeyboardButton("🌐 Вся система", callback_data="view_full")],
         [
@@ -537,13 +496,12 @@ async def start(update: Update, context):
     await update.message.reply_text(
         "🚀 Солнечная система\n\n"
         "/control — панель управления с кнопками\n"
-        "/snapshot — текущий снимок\n"
         "/status — полная информация об объектах\n"
         "/save — сохранить состояние\n"
         "/load — загрузить последнее сохранение\n"
         "/speed <число> — установить скорость\n"
         "/zoom <planet> — приблизить объект, например /zoom earth\n"
-        "Авто-снимок отправляется раз в минуту после первого сообщения боту.\n"
+        "/web3d — интерактивная 3D-сцена в браузере\n"
         "/play /pause /reset /rewind /forward"
     )
 
@@ -558,20 +516,6 @@ async def control(update: Update, context):
         f"🌍 {st['earth_dist']:.4f} а.е. | 🌙 {st['moon_dist']:.0f} тыс. км"
     )
     await update.message.reply_text(text, reply_markup=control_keyboard())
-
-
-async def _do_snapshot(target):
-    img = generate_image()
-    st = get_status()
-    caption = f"🌌 t = {st['time']:.4f} лет | ⚡ {st['speed']:.1f}x"
-    if st["moon_dist"] > 500:
-        caption += " | ⚠️ ЛУНА УЛЕТАЕТ!"
-    await target.reply_photo(photo=img, caption=caption)
-
-
-async def cmd_snapshot(update: Update, context):
-    remember_update_chat(update)
-    await _do_snapshot(update.message)
 
 
 async def cmd_status(update: Update, context):
@@ -667,16 +611,31 @@ async def cmd_gr(update: Update, context):
     await update.message.reply_text("🌌 Переключаю ОТО")
 
 
+def _build_web3d_url():
+    if WEB_BASE_URL:
+        return f"{WEB_BASE_URL.rstrip('/')}/3d"
+    return "http://127.0.0.1:8080/3d"
+
+
+async def cmd_web3d(update: Update, context):
+    remember_update_chat(update)
+    web_url = _build_web3d_url()
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🧊 Открыть 3D-сцену", url=web_url)]
+    ])
+    await update.message.reply_text(
+        "Открой интерактивную 3D-визуализацию в браузере.\n"
+        "Если бот запущен на сервере, укажи PUBLIC_BASE_URL, чтобы получить внешний URL.",
+        reply_markup=keyboard,
+    )
+
+
 async def button_handler(update: Update, context):
     query = update.callback_query
     await query.answer()
     if query.message:
         remember_chat(query.message.chat_id)
     data = query.data
-
-    if data == "snapshot":
-        await _do_snapshot(query.message)
-        return
 
     if data == "status":
         await query.message.reply_text(format_status(full=True))
@@ -723,30 +682,14 @@ async def button_handler(update: Update, context):
     await query.message.reply_text(labels.get(data, "✅ Выполнено"))
 
 
-async def auto_snapshot_loop(application):
-    await asyncio.sleep(60)
-    while True:
-        for chat_id in list(known_chat_ids):
-            try:
-                img = generate_image()
-                st = get_status()
-                caption = f"🕒 Авто-снимок | t = {st['time']:.4f} лет | ⚡ {st['speed']:.1f}x"
-                await application.bot.send_photo(chat_id=chat_id, photo=img, caption=caption)
-            except Exception as exc:
-                print(f"⚠️ Авто-снимок не отправлен в чат {chat_id}: {exc}")
-        await asyncio.sleep(60)
-
-
-async def on_startup(application):
-    asyncio.create_task(auto_snapshot_loop(application))
-
-
 def main():
     global known_chat_ids
     if not TOKEN:
         raise RuntimeError("TELEGRAM_BOT_TOKEN is not set. Add it in Replit Secrets before starting the bot.")
 
     keep_alive()
+    set_state_provider(get_web_state)
+    _reset_trails()
     known_chat_ids = load_chat_ids()
 
     if load_state():
@@ -757,10 +700,9 @@ def main():
     sim_thread = threading.Thread(target=simulation_loop, daemon=True)
     sim_thread.start()
 
-    app = Application.builder().token(TOKEN).post_init(on_startup).build()
+    app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("control", control))
-    app.add_handler(CommandHandler("snapshot", cmd_snapshot))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("save", cmd_save))
     app.add_handler(CommandHandler("load", cmd_load))
@@ -774,6 +716,7 @@ def main():
     app.add_handler(CommandHandler("speed", cmd_speed))
     app.add_handler(CommandHandler("zoom", cmd_zoom))
     app.add_handler(CommandHandler("gr", cmd_gr))
+    app.add_handler(CommandHandler("web3d", cmd_web3d))
     app.add_handler(CallbackQueryHandler(button_handler))
 
     print("🤖 Бот запущен с полной панелью управления")
