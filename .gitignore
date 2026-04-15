@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+*.exe
+*.zip
+*.rar
+uv.lock
+sim_save.json
+chat_ids.json
+.agents/
+.cache/
+.config/
+.local/
+.pythonlibs/
+.upm/
+attached_assets/
